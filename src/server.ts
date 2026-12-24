@@ -1,3 +1,4 @@
+import { createShutdownHandler } from "./shutdown"
 import { createApp } from "./app"
 import { startSessionReaper } from "./sessions"
 import { MAX_REQUEST_BODY_SIZE } from "./server-config"
@@ -41,11 +42,7 @@ try {
     },
   } as Parameters<typeof Bun.serve>[0])
 
-  const shutdown = () => {
-    stopReaper()
-    server.stop()
-    process.exit(0)
-  }
+  const shutdown = createShutdownHandler(server, stopReaper)
   process.on("SIGTERM", shutdown)
   process.on("SIGINT", shutdown)
 

@@ -236,13 +236,6 @@ export function createApp() {
     const session = getSessionByUploadToken(uploadToken)
     if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
 
-    for (const ch of session.channels.values()) {
-      ch.resolveCompletion()
-      try {
-        ch.writable.abort(new Error("session_deleted")).catch(() => {})
-      } catch {}
-    }
-    session.channels.clear()
     for (const w of session.receiverWaiters) w.reject(new Error("session_deleted"))
     session.receiverWaiters.clear()
     deleteSession(session)
@@ -449,17 +442,15 @@ export function createApp() {
     session.activeSenders++
     session.status = "active"
 
-    const onUploadAbort = () => ch.resolveCompletion()
-    c.req.raw.signal.addEventListener("abort", onUploadAbort, { once: true })
-
     try {
-      await body.pipeTo(ch.writable, { signal: c.req.raw.signal })
+      const signal = AbortSignal.any([c.req.raw.signal, ch.signal])
+      await body.pipeTo(ch.writable, { signal })
+      signal.throwIfAborted()
       incrementFiles()
       const countedBytes = ch.relayedBytes || session.fileSize || 0
       if (countedBytes > 0) incrementBytes(countedBytes)
-
-      await ch.completionPromise
     } catch (e: any) {
+      if (ch.signal.aborted) return c.json({ error: "receivers_lost" }, 409, { "cache-control": "no-store" })
       const isAbort =
         c.req.raw.signal.aborted ||
         (e instanceof DOMException && e.name === "AbortError") ||
@@ -469,11 +460,9 @@ export function createApp() {
       }
       return c.json({ error: "receivers_lost" }, 409, { "cache-control": "no-store" })
     } finally {
-      c.req.raw.signal.removeEventListener("abort", onUploadAbort)
       session.activeSenders = Math.max(0, session.activeSenders - 1)
       session.status = session.activeSenders > 0 ? "active" : "waiting"
       ch.sending = false
-      ch.resolveCompletion()
       session.channels.delete(channelId)
     }
 
@@ -488,33 +477,27 @@ export function createApp() {
       return c.json({ error: "too_many_receivers" }, 429, { "cache-control": "no-store" })
 
     const channelId = randomChannelId()
-    let resolveCompletion!: () => void
-    const completionPromise = new Promise<void>((resolve) => {
-      resolveCompletion = resolve
-    })
-
-    const channelState = {
-      id: channelId,
-      writable: null as unknown as WritableStream<Uint8Array>,
-      claimed: false,
-      sending: false,
-      createdAt: Date.now(),
-      relayedBytes: 0,
-      completionPromise,
-      resolveCompletion,
-    }
-
-    // Single TransformStream avoids an extra pipe hop on every relayed chunk
+    const abort = new AbortController()
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
+      start(controller) {
+        // Release pending writes even when the receiver has stopped reading.
+        abort.signal.addEventListener("abort", () => controller.error(abort.signal.reason), { once: true })
+      },
       transform(chunk, controller) {
         channelState.relayedBytes += chunk.byteLength
         controller.enqueue(chunk)
       },
-      flush() {
-        resolveCompletion()
-      },
     })
-    channelState.writable = writable
+    const channelState = {
+      id: channelId,
+      writable,
+      claimed: false,
+      sending: false,
+      createdAt: Date.now(),
+      relayedBytes: 0,
+      signal: abort.signal,
+      cancel: (reason: Error) => abort.abort(reason),
+    }
 
     session.channels.set(channelId, channelState)
     notifyReceiverAvailable(session)
@@ -522,10 +505,7 @@ export function createApp() {
 
     const onAbort = () => {
       session.channels.delete(channelId)
-      resolveCompletion()
-      try {
-        writable.abort(new Error("aborted")).catch(() => {})
-      } catch {}
+      channelState.cancel(new Error("receiver_disconnected"))
     }
 
     c.req.raw.signal.addEventListener("abort", onAbort, { once: true })

@@ -11,8 +11,8 @@ export type Channel = {
   sending: boolean
   createdAt: number
   relayedBytes: number
-  completionPromise: Promise<void>
-  resolveCompletion: () => void
+  signal: AbortSignal
+  cancel: (reason: Error) => void
 }
 
 export type Session = {
@@ -113,6 +113,8 @@ export function getSessionByDownloadToken(downloadToken: string) {
 }
 
 export function deleteSession(session: Session) {
+  for (const ch of session.channels.values()) ch.cancel(new Error("session_deleted"))
+  session.channels.clear()
   sessionsById.delete(session.id)
   sessionsByUploadToken.delete(session.uploadToken)
   sessionsByDownloadToken.delete(session.downloadToken)
@@ -175,10 +177,7 @@ export function startSessionReaper() {
       for (const [channelId, ch] of session.channels) {
         if (!ch.sending && now - ch.createdAt > ttlMs) {
           session.channels.delete(channelId)
-          ch.resolveCompletion()
-          try {
-            ch.writable.abort(new Error("channel_expired")).catch(() => {})
-          } catch {}
+          ch.cancel(new Error("channel_expired"))
         }
       }
       if (now - session.lastTouchedAt <= ttlMs) continue

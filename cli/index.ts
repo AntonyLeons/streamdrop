@@ -226,7 +226,9 @@ async function runSend(serverRaw: string, filePath: string) {
     totalSize = stat.size
   }
 
-  const sess = (await fetchJson(`${server}/session`, { method: "POST" })) as SessionRes
+  // Distinguish empty files from interrupted transfers without lengthening the receive code.
+  const sessionPath = totalSize === 0 ? "/session?size=0" : "/session"
+  const sess = (await fetchJson(`${server}${sessionPath}`, { method: "POST" })) as SessionRes
   if (!sess?.id || !sess.uploadToken || !sess.downloadToken) throw new Error("session_failed")
   activeUploadSession = { server, uploadToken: sess.uploadToken }
 
