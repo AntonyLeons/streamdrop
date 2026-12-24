@@ -44,7 +44,7 @@ scoop bucket add antonyleons https://github.com/AntonyLeons/homebrew-tap.git
 scoop install streamdrop-cli
 ```
 
-**npm (Node.js)**
+**npm (Node.js 22 or newer)**
 ```bash
 npm install -g streamdrop-cli
 ```

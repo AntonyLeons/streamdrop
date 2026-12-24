@@ -1,10 +1,11 @@
 import { test, expect, beforeAll, afterAll } from "bun:test"
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { rm, writeFile, readFile, mkdir } from "node:fs/promises"
+import { rm, writeFile, readFile, mkdir, mkdtemp, readdir } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { existsSync } from "node:fs"
+import { getSessionByDownloadToken } from "../src/sessions"
 import { createApp } from "../src/app"
 
 let testServer: any
@@ -227,46 +228,71 @@ test("CLI handles file overwrite protection correctly", async () => {
   await rm(expectedOverwrittenFile, { force: true })
 }, 30000)
 
-test("CLI sends and extracts a folder automatically", async () => {
-  const dirName = `cli-test-dir-${Date.now()}`
-  const dirPath = join(tmpdir(), dirName)
-  const receivedDirPath = join(process.cwd(), dirName)
-
-  await mkdir(dirPath, { recursive: true })
-  await writeFile(join(dirPath, "hello.txt"), "hello world")
-  await writeFile(join(dirPath, "nested.bin"), randomBytes(1024))
-
-  let shareUrl = ""
-  const sender = spawn(bunPath, [cliScriptPath, "send", dirPath, "--server", serverUrl])
-  
-  await new Promise<void>((resolve, reject) => {
-    let output = ""
-    sender.stdout.on("data", (data) => {
-      output += data.toString()
-      const cleanOutput = output.replace(/\x1b\[[0-9;]*m/g, "")
-      const match = cleanOutput.match(/Share URL:\s+(http[^\s]+)/)
-      if (match) {
-        shareUrl = match[1]
-        resolve()
+test.each(["P2P", "HTTP"])("CLI streams and extracts a directory over %s", async (transport) => {
+  const root = await mkdtemp(join(tmpdir(), "streamdrop-dir-"))
+  const source = join(root, "folder with spaces")
+  const destination = join(root, "received")
+  const payload = randomBytes(300 * 1024)
+  const app = createApp()
+  let relayRequests = 0
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname
+      // Disable signaling only for the receiver. The sender needs SSE to discover relay channels.
+      const token = path.match(/^\/session\/events\/(.+)$/)?.[1]
+      if (transport === "HTTP" && token && getSessionByDownloadToken(token)) {
+        return new Response(null, { status: 503 })
       }
-    })
-    sender.on("error", reject)
+      if (path.startsWith("/upload/")) relayRequests++
+      return app.fetch(req)
+    },
   })
+  const url = `http://localhost:${server.port}`
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)])
+  try {
+    await mkdir(join(source, "nested", "empty"), { recursive: true })
+    await mkdir(destination)
+    await writeFile(join(source, "hello.txt"), "hello world")
+    await writeFile(join(source, "nested", "data.bin"), payload)
+    await writeFile(join(source, "zero"), "")
 
-  const receiver = spawn(bunPath, [cliScriptPath, "receive", shareUrl, "--server", serverUrl])
-  await new Promise<void>((resolve) => receiver.on("close", resolve))
-  sender.kill()
+    const sender = spawn(bunPath, [cliScriptPath, "send", ".", "--server", url], { cwd: source, signal })
+    const shareUrl = await new Promise<string>((resolve, reject) => {
+      let output = ""
+      sender.stdout.on("data", chunk => {
+        output += chunk.toString()
+        const match = output.replace(/\x1b\[[0-9;]*m/g, "").match(/Share URL:\s+(http\S+)/)
+        if (match) resolve(match[1]!)
+      })
+      sender.on("error", reject)
+      sender.on("close", code => reject(new Error(`Sender exited before sharing (code ${code})`)))
+    })
 
-  // Verify extraction
-  expect(existsSync(receivedDirPath)).toBe(true)
-  expect(existsSync(join(receivedDirPath, "hello.txt"))).toBe(true)
-  const helloContent = await readFile(join(receivedDirPath, "hello.txt"), "utf8")
-  expect(helloContent).toBe("hello world")
+    const receiver = spawn(bunPath, [cliScriptPath, "receive", shareUrl], { cwd: destination, signal })
+    let output = ""
+    receiver.stdout.on("data", chunk => { output += chunk.toString() })
+    receiver.stderr.on("data", chunk => { output += chunk.toString() })
+    const code = await new Promise<number | null>((resolve, reject) => {
+      receiver.on("error", reject)
+      receiver.on("close", resolve)
+    })
+    expect(code, output).toBe(0)
+    expect(relayRequests, output).toBe(transport === "HTTP" ? 1 : 0)
+    if (transport === "P2P") expect(output).toContain("Connected (P2P)")
 
-  // Cleanup
-  await rm(dirPath, { recursive: true, force: true })
-  await rm(receivedDirPath, { recursive: true, force: true })
-}, 30000)
+    const folder = join(destination, "folder with spaces")
+    expect(await readFile(join(folder, "hello.txt"), "utf8")).toBe("hello world")
+    expect((await readFile(join(folder, "nested", "data.bin"))).equals(payload)).toBe(true)
+    expect(await readFile(join(folder, "zero"), "utf8")).toBe("")
+    expect(await readdir(join(folder, "nested", "empty"))).toEqual([])
+  } finally {
+    controller.abort()
+    server.stop(true)
+    await rm(root, { recursive: true, force: true })
+  }
+}, 30_000)
 
 test("CLI respects STREAMDROP_SERVER environment variable", async () => {
   const testFileName = `cli-test-env-${Date.now()}.bin`

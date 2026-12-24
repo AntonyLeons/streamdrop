@@ -5,7 +5,7 @@ import { existsSync, readFileSync, createReadStream, createWriteStream, mkdirSyn
 import { stat as statFs } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as tar from "tar"
-import { Readable, Writable, PassThrough } from "node:stream"
+import { Readable, Writable } from "node:stream"
 import { createInterface } from "node:readline"
 import pkg from "./package.json"
 import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } from "werift"
@@ -23,7 +23,7 @@ const fetchSession =
     ? new Bun.FetchSession({ keepAlive: { idleTimeout: 30, maxIdleSockets: 16 } })
     : null
 
-const httpFetch: typeof fetch = fetchSession ? fetchSession.fetch : globalThis.fetch
+const httpFetch = fetchSession ? fetchSession.fetch : globalThis.fetch
 
 let activeUploadSession: { server: string; uploadToken: string } | null = null
 
@@ -900,16 +900,13 @@ async function runReceive(input: string, overrideServer?: string | null) {
 
 function openInputStream(resolvedPath: string, isDir: boolean): ReadableStream<Uint8Array> {
   if (isDir) {
-    const nodeStream = tar.c(
+    return tar.create(
       {
         cwd: dirname(resolvedPath),
         portable: true,
       },
       [basename(resolvedPath)],
     )
-    const pass = new PassThrough()
-    nodeStream.pipe(pass)
-    return Readable.toWeb(pass) as ReadableStream<Uint8Array>
   }
   if (IS_BUN) {
     return Bun.file(resolvedPath).stream() as ReadableStream<Uint8Array>
@@ -939,15 +936,7 @@ function resolveExtractDir(outPath: string, outName: string): string {
 }
 
 async function extractTarStream(plain: ReadableStream<Uint8Array>, extractDir: string) {
-  const extractor = tar.x({ cwd: extractDir })
-  const pass = new PassThrough()
-  const extractDone = new Promise<void>((resolve, reject) => {
-    extractor.once("finish", resolve)
-    extractor.once("close", resolve)
-    extractor.once("error", reject)
-  })
-  pass.pipe(extractor)
-  await Promise.all([plain.pipeTo(Writable.toWeb(pass)), extractDone])
+  await tar.extract({ cwd: extractDir, input: plain })
 }
 
 function assertCompleteTransfer(plainBytes: number, expectedSize: number | undefined) {
