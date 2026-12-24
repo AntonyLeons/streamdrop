@@ -13,21 +13,48 @@ process.on("unhandledRejection", (reason) => {
 const port = Number(Bun.env.PORT ?? "3000")
 const app = createApp()
 
-startSessionReaper()
+const stopReaper = startSessionReaper()
+
+const tlsCertPath = Bun.env.TLS_CERT?.trim()
+const tlsKeyPath = Bun.env.TLS_KEY?.trim()
+const tls =
+  tlsCertPath && tlsKeyPath
+    ? {
+        cert: Bun.file(tlsCertPath),
+        key: Bun.file(tlsKeyPath),
+      }
+    : undefined
 
 try {
-  Bun.serve({ 
-    port, 
-    fetch: app.fetch, 
+  const server = Bun.serve({
+    port,
+    fetch: app.fetch,
     idleTimeout: 0,
     maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
+    // Native HTTP/2 (Bun 1.4.1+ / 1.5): serves h2 over ALPN when TLS is configured,
+    // or h2c prior-knowledge alongside HTTP/1.1 on the same port behind reverse proxies.
+    http2: true,
+    ...(tls ? { tls } : {}),
     error(err) {
       console.error("Server Error:", err)
       return new Response("Internal Server Error", { status: 500 })
-    }
-  })
-  if (Bun.env.NODE_ENV !== "production") console.log(`streamdrop listening on http://localhost:${port}`)
+    },
+  } as Parameters<typeof Bun.serve>[0])
+
+  const shutdown = () => {
+    stopReaper()
+    server.stop()
+    process.exit(0)
+  }
+  process.on("SIGTERM", shutdown)
+  process.on("SIGINT", shutdown)
+
+  if (Bun.env.NODE_ENV !== "production") {
+    const proto = tls ? "https" : "http"
+    console.log(`streamdrop listening on ${proto}://localhost:${port} (HTTP/1.1 + HTTP/2)`)
+  }
 } catch (e) {
+  stopReaper()
   console.error("streamdrop failed to start", e)
   throw e
 }

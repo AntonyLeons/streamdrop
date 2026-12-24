@@ -10,8 +10,9 @@ export type Channel = {
   claimed: boolean
   sending: boolean
   createdAt: number
-  completionPromise?: Promise<void>
-  resolveCompletion?: () => void
+  relayedBytes: number
+  completionPromise: Promise<void>
+  resolveCompletion: () => void
 }
 
 export type Session = {
@@ -24,12 +25,10 @@ export type Session = {
   lastTouchedAt: number
   status: SessionStatus
   activeSenders: number
-  receivers: Set<WritableStreamDefaultWriter<Uint8Array>>
   channels: Map<string, Channel>
   receiverWaiters: Set<Waiter>
   sseCallbacks?: Set<(eventData: any) => void>
   receiverSseCallbacks?: Set<(eventData: any) => void>
-  p2pActive?: boolean
 }
 
 const DEFAULT_MAX_RECEIVERS = 2000
@@ -52,7 +51,7 @@ export function getSessionCount() {
 export function getActiveTransferCount() {
   let count = 0
   for (const session of sessionsById.values()) {
-    if (session.activeSenders > 0 || session.receivers.size > 0) {
+    if (session.activeSenders > 0) {
       count++
     }
   }
@@ -76,12 +75,10 @@ export function createSession(now = Date.now()): Session | null {
     lastTouchedAt: now,
     status: "waiting",
     activeSenders: 0,
-    receivers: new Set(),
     channels: new Map(),
     receiverWaiters: new Set(),
     sseCallbacks: new Set(),
     receiverSseCallbacks: new Set(),
-    p2pActive: false,
   }
 
   sessionsById.set(id, session)
@@ -97,6 +94,10 @@ export function getSessionById(id: string) {
   const s = sessionsById.get(id)
   if (s) s.lastTouchedAt = Date.now()
   return s
+}
+
+export function hasSession(id: string) {
+  return sessionsById.has(id)
 }
 
 export function getSessionByUploadToken(uploadToken: string) {
@@ -115,6 +116,8 @@ export function deleteSession(session: Session) {
   sessionsById.delete(session.id)
   sessionsByUploadToken.delete(session.uploadToken)
   sessionsByDownloadToken.delete(session.downloadToken)
+  session.sseCallbacks?.clear()
+  session.receiverSseCallbacks?.clear()
 }
 
 export function notifyReceiverAvailable(session: Session) {
@@ -123,7 +126,7 @@ export function notifyReceiverAvailable(session: Session) {
 }
 
 export function waitForReceiverWithTimeout(session: Session, timeoutMs: number, signal?: AbortSignal) {
-  if (session.receivers.size > 0 || session.channels.size > 0) return Promise.resolve(true)
+  if (session.channels.size > 0) return Promise.resolve(true)
 
   return new Promise<boolean>((resolve) => {
     const waiter: Waiter = {
@@ -168,10 +171,19 @@ export function startSessionReaper() {
   const run = () => {
     const now = Date.now()
     for (const session of sessionsById.values()) {
+      // Expire abandoned non-sending channels that outlived the session TTL
+      for (const [channelId, ch] of session.channels) {
+        if (!ch.sending && now - ch.createdAt > ttlMs) {
+          session.channels.delete(channelId)
+          ch.resolveCompletion()
+          try {
+            ch.writable.abort(new Error("channel_expired")).catch(() => {})
+          } catch {}
+        }
+      }
       if (now - session.lastTouchedAt <= ttlMs) continue
       if (session.status === "active") continue
       if (session.activeSenders > 0) continue
-      if (session.receivers.size > 0) continue
       if (session.channels.size > 0) continue
       for (const w of session.receiverWaiters) w.reject(new Error("session_expired"))
       deleteSession(session)
@@ -216,9 +228,5 @@ function randomToken() {
 }
 
 function base64url(bytes: Uint8Array) {
-  return Buffer.from(bytes)
-    .toString("base64")
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "")
+  return bytes.toBase64({ alphabet: "base64url", omitPadding: true })
 }

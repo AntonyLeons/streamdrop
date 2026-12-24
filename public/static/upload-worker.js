@@ -60,7 +60,10 @@ async function encryptLoop() {
       if (done) break
       if (value) {
         encryptedBytes += value.byteLength
-        const buf = value.buffer
+        const buf =
+          value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+            ? value.buffer
+            : value.slice().buffer
         // Transfer the array buffer to the main thread to avoid copy overhead
         self.postMessage({ type: "chunk", data: buf, bytes: encryptedBytes }, [buf])
       }

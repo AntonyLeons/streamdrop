@@ -19,6 +19,10 @@ streamdrop.app {
         # This allows Caddy to batch writes to the network, massively reducing
         # CPU usage and TLS encryption overhead for high-speed transfers.
         flush_interval -1
+        # Use cleartext HTTP/2 (h2c) with HTTP/1.1 fallback (supported natively by Bun 1.4.1+)
+        transport http {
+            versions h2c 1.1
+        }
     }
 
     header {

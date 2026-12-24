@@ -173,3 +173,45 @@ test("GET /session/events/:token starts event stream successfully", async () => 
   expect(res.status).toBe(200)
   expect(res.headers.get("content-type")).toContain("text/event-stream")
 })
+
+test("POST /session/signal/:token returns 400 on invalid JSON", async () => {
+  const app = createApp()
+  const session = createSession()
+  if (!session) throw new Error("unexpected session cap hit")
+
+  const res = await app.request(`/session/signal/${session.downloadToken}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{not-valid-json",
+  })
+  expect(res.status).toBe(400)
+  expect(await res.json()).toEqual({ error: "invalid_json" })
+})
+
+test("GET /:id renders server_url and escapes script-breaking characters", async () => {
+  const app = createApp()
+  const session = createSession()
+  if (!session) throw new Error("unexpected session cap hit")
+  session.fileName = "evil<!--test>.txt"
+
+  const res = await app.request(`/${session.id}`)
+  expect(res.status).toBe(200)
+  const html = await res.text()
+  expect(html).not.toContain("{{server_url}}")
+  expect(html).not.toContain("evil<!--test>")
+  expect(html).toContain("\\u003c!--test\\u003e")
+})
+
+test("POST /session accepts matching HTTPS origin without x-forwarded-proto", async () => {
+  const app = createApp()
+  const req = new Request("https://streamdrop.example/session", {
+    method: "POST",
+    headers: {
+      host: "streamdrop.example",
+      origin: "https://streamdrop.example",
+      "sec-fetch-site": "same-origin",
+    },
+  })
+  const res = await app.fetch(req)
+  expect(res.status).toBe(200)
+})

@@ -9,8 +9,11 @@
     "start": "bun src/server.ts",
     "test": "bun test src tests/*.test.ts",
     "test:e2e": "playwright test",
-    "check": "bunx tsc -p tsconfig.json",
-    "cli:build": "bun build cli/index.ts --compile --outfile dist/streamdrop-cli",
+    "check": "bun --check",
+    "lint": "bun lint --quiet src/ cli/ public/static/",
+    "build:vendor": "bun build src/vendor/qrcode-entry.ts --target browser --format iife --minify --outfile public/static/vendor/qrcode.min.js",
+    "cli:build": "bun compile cli/index.ts --trim --outfile dist/streamdrop-cli",
+    "server:build": "bun compile src/server.ts --trim --asset public --asset templates --outfile dist/streamdrop-server",
     "cli:build-npm": "bun build cli/index.ts --target node --outfile cli-pkg/index.js && echo \"#!/usr/bin/env node\" | cat - cli-pkg/index.js > cli-pkg/index.tmp && mv cli-pkg/index.tmp cli-pkg/index.js && chmod +x cli-pkg/index.js && cp cli/README.md cli-pkg/README.md && cp cli/package.json cli-pkg/package.json",
     "cli:dev": "bun cli/index.ts"
   },

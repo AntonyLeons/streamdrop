@@ -34,9 +34,11 @@ export function incrementSessions() {
 }
 
 export function incrementBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return
   checkMonth()
-  serverStats.totalBytes += BigInt(bytes)
-  monthlyStats.totalBytes += BigInt(bytes)
+  const n = BigInt(Math.trunc(bytes))
+  serverStats.totalBytes += n
+  monthlyStats.totalBytes += n
 }
 
 export function incrementFiles() {

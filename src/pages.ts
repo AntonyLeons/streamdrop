@@ -57,7 +57,7 @@ async function render(viewPath: string, tokens: Record<string, string> = {}): Pr
 
 export async function renderUploadPage(session: Session | null, nonce: string): Promise<string> {
   const config = session
-    ? JSON.stringify({
+    ? safeJsonForScript({
         id: session.id,
         uploadToken: session.uploadToken,
         downloadToken: session.downloadToken,
@@ -70,15 +70,15 @@ export async function renderUploadPage(session: Session | null, nonce: string): 
     title: "StreamDrop — Encrypted File Transfer",
     heading: "StreamDrop",
     subtitle: "End-to-end encrypted. Zero storage. Real-time.",
-    session_id: escapeHtml(session?.id ?? "—"),
+    session_id: Bun.escapeHTML(session?.id ?? "—"),
     nonce,
     config,
-    server_url: process.env.STREAMDROP_SERVER || "https://streamdrop.app",
+    server_url: safeStringForScript(Bun.env.STREAMDROP_SERVER || "https://streamdrop.app"),
   })
 }
 
 export async function renderDownloadPage(session: Session, nonce: string): Promise<string> {
-  const config = JSON.stringify({
+  const config = safeJsonForScript({
     id: session.id,
     downloadToken: session.downloadToken,
     name: session.fileName,
@@ -89,9 +89,10 @@ export async function renderDownloadPage(session: Session, nonce: string): Promi
     title: "StreamDrop — Receive File",
     heading: "Receive",
     subtitle: "Decryption happens locally in your browser. The server never sees your file.",
-    session_id: escapeHtml(session.id),
+    session_id: Bun.escapeHTML(session.id),
     nonce,
     config,
+    server_url: safeStringForScript(Bun.env.STREAMDROP_SERVER || "https://streamdrop.app"),
   })
 }
 
@@ -131,11 +132,17 @@ export async function renderTermsPage(nonce: string): Promise<string> {
 // Utilities
 // ---------------------------------------------------------------------------
 
-function escapeHtml(s: string) {
-  return s
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;")
+/** Serialize JSON safely for direct interpolation inside a `<script>` block. */
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029")
+}
+
+/** Escape a string safely for interpolation inside double-quoted JS string literals in `<script>`. */
+function safeStringForScript(value: string): string {
+  return safeJsonForScript(value).slice(1, -1)
 }
