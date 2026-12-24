@@ -12,6 +12,8 @@ The StreamDrop CLI allows you to securely send and receive files (and entire fol
 
 ## Installation
 
+The npm package requires Node.js 22 or newer.
+
 ### macOS / Linux (Homebrew)
 ```bash
 brew tap AntonyLeons/tap

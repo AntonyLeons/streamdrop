@@ -26,10 +26,10 @@
   "dependencies": {
     "@noble/curves": "^2.2.0",
     "qrcode": "^1.5.4",
-    "tar": "^7.5.19",
+    "tar": "^8.2.0",
     "werift": "^0.23.0"
   },
-  "devDependencies": {
-    "@types/tar": "^7.0.87"
+  "engines": {
+    "node": ">=22"
   }
 }
