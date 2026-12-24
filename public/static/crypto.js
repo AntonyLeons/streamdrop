@@ -1,13 +1,21 @@
 const MAGIC = new Uint8Array([0x53, 0x44, 0x31])
 const HEADER_LEN = 3 + 4 + 12
+const MAX_CHUNK_SIZE = 64 * 1024 * 1024
+const GCM_TAG_LEN = 16
 
 export function base64urlEncode(bytes) {
-  let s = btoa(String.fromCharCode(...bytes))
-  s = s.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
-  return s
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64({ alphabet: "base64url", omitPadding: true })
+  }
+  let bin = ""
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
 }
 
 export function base64urlDecode(s) {
+  if (typeof Uint8Array.fromBase64 === "function") {
+    return Uint8Array.fromBase64(s, { alphabet: "base64url" })
+  }
   const padded = s.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((s.length + 3) % 4)
   const bin = atob(padded)
   const out = new Uint8Array(bin.length)
@@ -91,6 +99,7 @@ export function createDecryptTransform({ key, sessionId, onProgress }) {
           const magic = buf.slice(0, 3)
           if (!eq3(magic, MAGIC)) throw new Error("bad_magic")
           chunkSize = readU32(buf, 3)
+          if (chunkSize === 0 || chunkSize > MAX_CHUNK_SIZE) throw new Error("bad_chunk_size")
           baseIv = buf.slice(7, 19)
           buf = buf.slice(HEADER_LEN)
           headerParsed = true
@@ -100,6 +109,9 @@ export function createDecryptTransform({ key, sessionId, onProgress }) {
         if (buf.byteLength < 8) return
         const chunkIndex = readU32(buf, 0)
         const cipherLen = readU32(buf, 4)
+        if (cipherLen < GCM_TAG_LEN || cipherLen > chunkSize + GCM_TAG_LEN) {
+          throw new Error("bad_cipher_len")
+        }
         if (buf.byteLength < 8 + cipherLen) return
         if (chunkIndex !== expectedChunkIndex) throw new Error("bad_chunk_index")
 
@@ -123,6 +135,9 @@ export function createDecryptTransform({ key, sessionId, onProgress }) {
     flush(controller) {
       if (!headerParsed) {
         throw new Error("Empty or invalid encrypted stream (no header found)")
+      }
+      if (buf.byteLength > 0) {
+        throw new Error("truncated_stream")
       }
     }
   })

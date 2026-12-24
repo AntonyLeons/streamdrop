@@ -222,3 +222,38 @@ async function claimChannelId(base: string, uploadToken: string) {
   }
   throw new Error("claim_timeout")
 }
+
+for (const action of ["delete session", "disconnect receiver"]) {
+  test(`active relay stops on ${action}`, async () => {
+    const app = createApp()
+    const session = createSession()!
+    const receiver = new AbortController()
+    const download = await app.request(`/d/${session.downloadToken}`, { signal: receiver.signal })
+    const channelId = download.headers.get("x-streamdrop-channel")
+    const reader = download.body!.getReader()
+    let cancelled = false
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]))
+        controller.enqueue(new Uint8Array([2]))
+      },
+      cancel() { cancelled = true },
+    })
+    const upload = app.request(`/upload/${session.uploadToken}/${channelId}`, { method: "PUT", body })
+    expect((await reader.read()).value).toEqual(new Uint8Array([1]))
+
+    if (action === "delete session") {
+      const res = await app.request(`/session/${session.uploadToken}`, { method: "DELETE" })
+      expect(res.status).toBe(200)
+    } else {
+      receiver.abort()
+    }
+
+    const result = await upload
+    expect(result.status).toBe(409)
+    expect(cancelled).toBe(true)
+    await expect(reader.read()).rejects.toThrow()
+    expect(session.channels.size).toBe(0)
+    expect(session.activeSenders).toBe(0)
+  })
+}

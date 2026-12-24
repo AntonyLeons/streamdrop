@@ -1,5 +1,4 @@
 import { Hono } from "hono"
-import { serveStatic } from "hono/bun"
 import { streamSSE } from "hono/streaming"
 import {
   createSession,
@@ -7,8 +6,8 @@ import {
   getSessionByDownloadToken,
   getSessionById,
   getSessionByUploadToken,
+  hasSession,
   notifyReceiverAvailable,
-  type Session,
   deleteSession,
   waitForReceiverWithTimeout,
   getSessionCount,
@@ -42,7 +41,7 @@ export function createApp() {
     const durationMs = performance.now() - start
     if (method !== "OPTIONS") {
       console.log(
-        `[HTTP] ${method} ${new URL(url).pathname} - ${status} - ${durationMs.toFixed(1)}ms`,
+        `[HTTP] ${method} ${redactPathForLog(new URL(url).pathname)} - ${status} - ${durationMs.toFixed(1)}ms`,
       )
     }
     setSecurityHeaders(c.res.headers, nonce)
@@ -151,12 +150,27 @@ export function createApp() {
     })
   })
 
-  app.use("/static/*", serveStatic({
-    root: "./public",
-    onFound: (_path, c) => {
-      c.header("cache-control", "public, max-age=31536000, immutable")
+  const PUBLIC_DIR = new URL("../public/", import.meta.url)
+
+  app.get("/static/*", async (c) => {
+    const pathname = new URL(c.req.url).pathname
+    let relPath: string
+    try {
+      relPath = decodeURIComponent(pathname).replace(/^\/+/, "")
+    } catch {
+      return c.notFound()
     }
-  }))
+    if (!relPath.startsWith("static/") || relPath.includes("..") || relPath.includes("\\")) {
+      return c.notFound()
+    }
+    const file = Bun.file(new URL(relPath, PUBLIC_DIR))
+    if (!(await file.exists())) return c.notFound()
+    return new Response(file, {
+      headers: {
+        "cache-control": "public, max-age=31536000, immutable",
+      },
+    })
+  })
 
   app.get("/health", (c) => c.json({ ok: true }))
 
@@ -222,14 +236,8 @@ export function createApp() {
     const session = getSessionByUploadToken(uploadToken)
     if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
 
-    for (const writer of session.receivers) writer.abort().catch(() => {})
-    for (const ch of session.channels.values()) {
-      try {
-        ch.writable.abort(new Error("session_deleted")).catch(() => {})
-      } catch {}
-    }
-    session.channels.clear()
     for (const w of session.receiverWaiters) w.reject(new Error("session_deleted"))
+    session.receiverWaiters.clear()
     deleteSession(session)
     return c.json({ ok: true }, 200, { "cache-control": "no-store" })
   })
@@ -246,11 +254,25 @@ export function createApp() {
     if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
 
     return streamSSE(c, async (stream) => {
+      let aborted = false
+      let wakeSleep: (() => void) | undefined
+
       const callback = (eventData: any) => {
+        if (aborted || stream.aborted) return
         stream.writeSSE({
           event: eventData.event,
           data: JSON.stringify(eventData.data),
         }).catch(() => {})
+      }
+
+      const onAbort = () => {
+        aborted = true
+        if (isSender) {
+          session.sseCallbacks?.delete(callback)
+        } else {
+          session.receiverSseCallbacks?.delete(callback)
+        }
+        wakeSleep?.()
       }
 
       if (isSender) {
@@ -258,10 +280,7 @@ export function createApp() {
           session.sseCallbacks = new Set()
         }
         session.sseCallbacks.add(callback)
-
-        stream.onAbort(() => {
-          session.sseCallbacks?.delete(callback)
-        })
+        stream.onAbort(onAbort)
 
         await stream.writeSSE({ event: "connected", data: "ok" })
 
@@ -278,10 +297,7 @@ export function createApp() {
           session.receiverSseCallbacks = new Set()
         }
         session.receiverSseCallbacks.add(callback)
-
-        stream.onAbort(() => {
-          session.receiverSseCallbacks?.delete(callback)
-        })
+        stream.onAbort(onAbort)
 
         await stream.writeSSE({ event: "connected", data: "ok" })
 
@@ -289,20 +305,34 @@ export function createApp() {
         notifySessionEvent(session, "receiver_online", { ok: true })
       }
 
-      while (true) {
-        await Bun.sleep(15000)
-        try {
-          await stream.writeSSE({ event: "ping", data: "heartbeat" })
-        } catch {
-          break
+      try {
+        while (!aborted && !stream.aborted && !c.req.raw.signal.aborted && hasSession(session.id)) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              wakeSleep = undefined
+              resolve()
+            }, 15000)
+            wakeSleep = () => {
+              clearTimeout(timer)
+              wakeSleep = undefined
+              resolve()
+            }
+          })
+          if (aborted || stream.aborted || c.req.raw.signal.aborted || !hasSession(session.id)) break
+          try {
+            await stream.writeSSE({ event: "ping", data: "heartbeat" })
+          } catch {
+            break
+          }
         }
+      } finally {
+        onAbort()
       }
     })
   })
 
   app.post("/session/signal/:token", async (c) => {
     const token = c.req.param("token")
-    const body = await c.req.json()
 
     let session = getSessionByUploadToken(token)
     let isSender = true
@@ -312,6 +342,13 @@ export function createApp() {
     }
 
     if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
+
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ error: "invalid_json" }, 400, { "cache-control": "no-store" })
+    }
 
     if (isSender) {
       notifyReceiverEvent(session, "signal", body)
@@ -327,7 +364,7 @@ export function createApp() {
     const session = getSessionById(id)
     if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
     if (session.status === "done") return c.json({ error: "done" }, 410, { "cache-control": "no-store" })
-    if (session.receivers.size > 0 || session.channels.size > 0)
+    if (session.channels.size > 0)
       return c.json({ ok: true }, 200, { "cache-control": "no-store" })
 
     const ok = await waitForReceiverWithTimeout(session, 25_000, c.req.raw.signal)
@@ -384,31 +421,36 @@ export function createApp() {
     return c.html(await renderDownloadPage(session, c.get("cspNonce")), 200, { "cache-control": "no-store" })
   })
 
-  app.on(["PUT", "POST"], "/upload/:uploadToken/:channelId", async (c) => {
+  async function handleUpload(c: any, isRaw: boolean) {
     const uploadToken = c.req.param("uploadToken")
     const session = getSessionByUploadToken(uploadToken)
-    if (!session) return c.json({ error: "not_found" }, 404)
+    if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
     const channelId = c.req.param("channelId")
     const ch = session.channels.get(channelId)
     if (!ch) return c.json({ error: "channel_not_found" }, 404, { "cache-control": "no-store" })
     if (ch.sending) return c.json({ error: "sender_exists" }, 409, { "cache-control": "no-store" })
 
     const body = c.req.raw.body
-    if (!body) return c.json({ error: "missing_body" }, 400)
+    if (!body) return c.json({ error: "missing_body" }, 400, { "cache-control": "no-store" })
+
+    if (isRaw) {
+      const name = c.req.query("name") || c.req.header("x-file-name") || undefined
+      if (name) session.fileName = safeFileName(name) || undefined
+    }
 
     ch.sending = true
     session.activeSenders++
     session.status = "active"
 
     try {
-      await body.pipeTo(ch.writable, { signal: c.req.raw.signal })
+      const signal = AbortSignal.any([c.req.raw.signal, ch.signal])
+      await body.pipeTo(ch.writable, { signal })
+      signal.throwIfAborted()
       incrementFiles()
-      if (session.fileSize) incrementBytes(session.fileSize)
-
-      if (ch.completionPromise) {
-        await ch.completionPromise
-      }
+      const countedBytes = ch.relayedBytes || session.fileSize || 0
+      if (countedBytes > 0) incrementBytes(countedBytes)
     } catch (e: any) {
+      if (ch.signal.aborted) return c.json({ error: "receivers_lost" }, 409, { "cache-control": "no-store" })
       const isAbort =
         c.req.raw.signal.aborted ||
         (e instanceof DOMException && e.name === "AbortError") ||
@@ -425,55 +467,9 @@ export function createApp() {
     }
 
     return c.json({ ok: true }, 200, { "cache-control": "no-store" })
-  })
+  }
 
-  app.on(["PUT", "POST"], "/raw/upload/:uploadToken/:channelId", async (c) => {
-    const uploadToken = c.req.param("uploadToken")
-    const session = getSessionByUploadToken(uploadToken)
-    if (!session) return c.json({ error: "not_found" }, 404)
-    const channelId = c.req.param("channelId")
-    const ch = session.channels.get(channelId)
-    if (!ch) return c.json({ error: "channel_not_found" }, 404, { "cache-control": "no-store" })
-    if (ch.sending) return c.json({ error: "sender_exists" }, 409, { "cache-control": "no-store" })
-
-    const body = c.req.raw.body
-    if (!body) return c.json({ error: "missing_body" }, 400)
-
-    const name = c.req.query("name") || c.req.header("x-file-name") || undefined
-    if (name) session.fileName = safeFileName(name) || undefined
-
-    ch.sending = true
-    session.activeSenders++
-    session.status = "active"
-
-    try {
-      await body.pipeTo(ch.writable, { signal: c.req.raw.signal })
-      incrementFiles()
-      if (session.fileSize) incrementBytes(session.fileSize)
-
-      if (ch.completionPromise) {
-        await ch.completionPromise
-      }
-    } catch (e: any) {
-      const isAbort =
-        c.req.raw.signal.aborted ||
-        (e instanceof DOMException && e.name === "AbortError") ||
-        (e instanceof Error && /abort|cancel|closed/i.test(e.message))
-      if (isAbort) {
-        return c.json({ error: "aborted" }, 200, { "cache-control": "no-store" })
-      }
-      return c.json({ error: "receivers_lost" }, 409, { "cache-control": "no-store" })
-    } finally {
-      session.activeSenders = Math.max(0, session.activeSenders - 1)
-      session.status = session.activeSenders > 0 ? "active" : "waiting"
-      ch.sending = false
-      session.channels.delete(channelId)
-    }
-
-    return c.json({ ok: true }, 200, { "cache-control": "no-store" })
-  })
-
-  app.get("/d/:downloadToken", async (c) => {
+  function handleDownload(c: any, isRaw: boolean) {
     const downloadToken = c.req.param("downloadToken")
     const session = getSessionByDownloadToken(downloadToken)
     if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
@@ -481,33 +477,35 @@ export function createApp() {
       return c.json({ error: "too_many_receivers" }, 429, { "cache-control": "no-store" })
 
     const channelId = randomChannelId()
-    const { readable: rawReadable, writable } = new TransformStream()
-    let resolveCompletion: (() => void) | undefined
-    const completionPromise = new Promise<void>((resolve) => {
-      resolveCompletion = resolve
+    const abort = new AbortController()
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
+      start(controller) {
+        // Release pending writes even when the receiver has stopped reading.
+        abort.signal.addEventListener("abort", () => controller.error(abort.signal.reason), { once: true })
+      },
+      transform(chunk, controller) {
+        channelState.relayedBytes += chunk.byteLength
+        controller.enqueue(chunk)
+      },
     })
-    const readable = rawReadable.pipeThrough(new TransformStream({
-      flush() {
-        if (resolveCompletion) resolveCompletion()
-      }
-    }))
-    session.channels.set(channelId, {
+    const channelState = {
       id: channelId,
       writable,
       claimed: false,
       sending: false,
       createdAt: Date.now(),
-      completionPromise,
-      resolveCompletion,
-    })
+      relayedBytes: 0,
+      signal: abort.signal,
+      cancel: (reason: Error) => abort.abort(reason),
+    }
+
+    session.channels.set(channelId, channelState)
     notifyReceiverAvailable(session)
     notifySessionEvent(session, "channel_created", { channelId })
 
     const onAbort = () => {
       session.channels.delete(channelId)
-      try {
-        writable.abort(new Error("aborted")).catch(() => {})
-      } catch {}
+      channelState.cancel(new Error("receiver_disconnected"))
     }
 
     c.req.raw.signal.addEventListener("abort", onAbort, { once: true })
@@ -517,63 +515,30 @@ export function createApp() {
     headers.set("cache-control", "no-store")
     headers.set("accept-ranges", "none")
     headers.set("x-accel-buffering", "no")
-    setAttachmentContentDisposition(headers, "streamdrop.enc")
+    setAttachmentContentDisposition(
+      headers,
+      isRaw ? safeFileName(session.fileName) || "streamdrop.bin" : "streamdrop.enc",
+    )
     headers.set("x-streamdrop-channel", channelId)
 
     return new Response(readable, { status: 200, headers })
-  })
+  }
 
-  app.get("/raw/d/:downloadToken", async (c) => {
-    const downloadToken = c.req.param("downloadToken")
-    const session = getSessionByDownloadToken(downloadToken)
-    if (!session) return c.json({ error: "not_found" }, 404, { "cache-control": "no-store" })
-    if (session.channels.size >= getMaxReceivers())
-      return c.json({ error: "too_many_receivers" }, 429, { "cache-control": "no-store" })
-
-    const channelId = randomChannelId()
-    const { readable: rawReadable, writable } = new TransformStream()
-    let resolveCompletion: (() => void) | undefined
-    const completionPromise = new Promise<void>((resolve) => {
-      resolveCompletion = resolve
-    })
-    const readable = rawReadable.pipeThrough(new TransformStream({
-      flush() {
-        if (resolveCompletion) resolveCompletion()
-      }
-    }))
-    session.channels.set(channelId, {
-      id: channelId,
-      writable,
-      claimed: false,
-      sending: false,
-      createdAt: Date.now(),
-      completionPromise,
-      resolveCompletion,
-    })
-    notifyReceiverAvailable(session)
-    notifySessionEvent(session, "channel_created", { channelId })
-
-    const onAbort = () => {
-      session.channels.delete(channelId)
-      try {
-        writable.abort(new Error("aborted")).catch(() => {})
-      } catch {}
-    }
-
-    c.req.raw.signal.addEventListener("abort", onAbort, { once: true })
-
-    const headers = new Headers()
-    headers.set("content-type", "application/octet-stream")
-    headers.set("cache-control", "no-store")
-    headers.set("accept-ranges", "none")
-    headers.set("x-accel-buffering", "no")
-    setAttachmentContentDisposition(headers, safeFileName(session.fileName) || "streamdrop.bin")
-    headers.set("x-streamdrop-channel", channelId)
-
-    return new Response(readable, { status: 200, headers })
-  })
+  app.on(["PUT", "POST"], "/upload/:uploadToken/:channelId", (c) => handleUpload(c, false))
+  app.on(["PUT", "POST"], "/raw/upload/:uploadToken/:channelId", (c) => handleUpload(c, true))
+  app.get("/d/:downloadToken", (c) => handleDownload(c, false))
+  app.get("/raw/d/:downloadToken", (c) => handleDownload(c, true))
 
   return app
+}
+
+function redactPathForLog(pathname: string): string {
+  return pathname
+    .replace(/^(\/(?:raw\/)?upload\/)[^/]+\/[^/]+$/, "$1[redacted]/[redacted]")
+    .replace(/^(\/(?:raw\/)?d\/)[^/]+$/, "$1[redacted]")
+    .replace(/^(\/claim\/)[^/]+$/, "$1[redacted]")
+    .replace(/^(\/session\/(?:events|signal)\/)[^/]+$/, "$1[redacted]")
+    .replace(/^(\/session\/)[^/]+$/, "$1[redacted]")
 }
 
 function safeFileName(name?: string) {
@@ -615,10 +580,12 @@ function getAllowedOrigin(req: Request) {
   const xfHost = (req.headers.get("x-forwarded-host") || "").split(",")[0]?.trim()
   if (xfProto && xfHost) return `${xfProto}://${xfHost}`
 
-  const host = req.headers.get("host")
-  if (host) return `http://${host}`
+  const parsedUrl = new URL(req.url)
+  const proto = xfProto || parsedUrl.protocol.replace(":", "")
+  const host = xfHost || req.headers.get("host")
+  if (host) return `${proto}://${host}`
 
-  return new URL(req.url).origin
+  return parsedUrl.origin
 }
 
 function randomNonce() {
@@ -626,7 +593,7 @@ function randomNonce() {
 }
 
 function base64url(bytes: Uint8Array) {
-  return Buffer.from(bytes).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
+  return bytes.toBase64({ alphabet: "base64url", omitPadding: true })
 }
 
 

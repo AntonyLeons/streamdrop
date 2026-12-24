@@ -1,6 +1,6 @@
 import QRCode from "qrcode"
 import { createDecryptTransform, createEncryptStream } from "../public/static/crypto.js"
-import { basename, extname, dirname, join } from "node:path"
+import { basename, extname, dirname, join, resolve } from "node:path"
 import { existsSync, readFileSync, createReadStream, createWriteStream, mkdirSync } from "node:fs"
 import { stat as statFs } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -14,6 +14,18 @@ import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } from "werif
 type SessionRes = { id: string; uploadToken: string; downloadToken: string }
 
 const DEFAULT_SERVER = "https://streamdrop.app"
+const IS_BUN = typeof Bun !== "undefined"
+
+// Dedicated Bun.FetchSession (Bun 1.5 / 1.4.3+) keeps a shared keep-alive socket pool
+// across signaling, claim, and transfer requests while remaining Node-compatible for cli-pkg.
+const fetchSession =
+  IS_BUN && typeof Bun.FetchSession === "function"
+    ? new Bun.FetchSession({ keepAlive: { idleTimeout: 30, maxIdleSockets: 16 } })
+    : null
+
+const httpFetch: typeof fetch = fetchSession ? fetchSession.fetch : globalThis.fetch
+
+let activeUploadSession: { server: string; uploadToken: string } | null = null
 
 function getDefaultServer() {
   if (process.env.STREAMDROP_SERVER) return process.env.STREAMDROP_SERVER
@@ -39,8 +51,18 @@ process.on("unhandledRejection", (reason: any) => {
   process.exit(1)
 })
 
-process.on("SIGINT", () => {
+process.on("SIGINT", async () => {
   console.log("\n\n\x1b[31mTransfer cancelled.\x1b[0m")
+  if (activeUploadSession) {
+    const { server, uploadToken } = activeUploadSession
+    activeUploadSession = null
+    try {
+      await httpFetch(`${server}/session/${uploadToken}`, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(1000),
+      })
+    } catch {}
+  }
   process.exit(0)
 })
 
@@ -78,7 +100,7 @@ if (cmd === "send") {
     printHelp()
     process.exit(1)
   }
-  const overrideServer = getFlagValue("--server") ?? getDefaultServer()
+  const overrideServer = getFlagValue("--server")
   try {
     await runReceive(input, overrideServer)
   } catch (err: any) {
@@ -138,25 +160,26 @@ function normalizeServer(s: string) {
   }
 }
 
-function randInt(n: number) {
-  const x = crypto.getRandomValues(new Uint32Array(1))[0]!
-  return x % n
-}
-
 function base64urlEncode(bytes: Uint8Array) {
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64({ alphabet: "base64url", omitPadding: true })
+  }
   return Buffer.from(bytes).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
 }
 
 function base64urlDecode(s: string) {
+  if (typeof Uint8Array.fromBase64 === "function") {
+    return Uint8Array.fromBase64(s, { alphabet: "base64url" })
+  }
   const padded = s.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((s.length + 3) % 4)
   return new Uint8Array(Buffer.from(padded, "base64"))
 }
 
 function formatBytes(bytes: number) {
-  if (bytes === 0) return "0 B"
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B"
   const k = 1024
   const sizes = ["B", "KB", "MB", "GB", "TB"]
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const i = Math.max(0, Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k))))
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i]
 }
 
@@ -189,11 +212,12 @@ function printSuccess(action: string, current: number, total?: number) {
 
 async function runSend(serverRaw: string, filePath: string) {
   const server = normalizeServer(serverRaw)
-  if (!existsSync(filePath)) throw new Error("file_not_found")
+  const resolvedPath = resolve(filePath)
+  if (!existsSync(resolvedPath)) throw new Error("file_not_found")
   
-  const stat = await statFs(filePath)
+  const stat = await statFs(resolvedPath)
 
-  let fileName = basename(filePath)
+  let fileName = basename(resolvedPath)
   let totalSize: number | undefined
   if (stat.isDirectory()) {
     fileName = `${fileName}.sd-dir.tar`
@@ -202,12 +226,15 @@ async function runSend(serverRaw: string, filePath: string) {
     totalSize = stat.size
   }
 
-  const sess = (await fetchJson(`${server}/session`, { method: "POST" })) as SessionRes
+  // Distinguish empty files from interrupted transfers without lengthening the receive code.
+  const sessionPath = totalSize === 0 ? "/session?size=0" : "/session"
+  const sess = (await fetchJson(`${server}${sessionPath}`, { method: "POST" })) as SessionRes
   if (!sess?.id || !sess.uploadToken || !sess.downloadToken) throw new Error("session_failed")
+  activeUploadSession = { server, uploadToken: sess.uploadToken }
 
   const rawKey = crypto.getRandomValues(new Uint8Array(32))
   const keyFrag = base64urlEncode(rawKey)
-  const sizeSegment = totalSize ? `,${totalSize}` : ""
+  const sizeSegment = totalSize !== undefined ? `,${totalSize}` : ""
   const shareUrl = `${server}/${sess.id}#${keyFrag},${encodeURIComponent(fileName)}${sizeSegment}`
   const receiveCode = `${sess.id}:${keyFrag}:${encodeURIComponent(fileName)}`
 
@@ -235,7 +262,7 @@ async function runSend(serverRaw: string, filePath: string) {
   console.log(`\x1b[33mWaiting for receiver...\x1b[0m`)
 
   const sseUrl = `${server}/session/events/${sess.uploadToken}`
-  const sseRes = await fetch(sseUrl)
+  const sseRes = await httpFetch(sseUrl)
   if (!sseRes.ok) throw new Error(`Events stream connection failed: ${sseRes.status}`)
   if (!sseRes.body) throw new Error("Events stream returned empty body")
 
@@ -273,7 +300,7 @@ async function runSend(serverRaw: string, filePath: string) {
 
           pc.onicecandidate = (event: any) => {
             if (event.candidate) {
-              fetch(`${server}/session/signal/${sess.uploadToken}`, {
+              httpFetch(`${server}/session/signal/${sess.uploadToken}`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({ type: "candidate", candidate: event.candidate })
@@ -312,18 +339,7 @@ async function runSend(serverRaw: string, filePath: string) {
               startTime = 0
               let uploadedBytes = 0
 
-              let streamToRead: ReadableStream<Uint8Array>
-              if (stat.isDirectory()) {
-                const nodeStream = tar.c({
-                  cwd: dirname(filePath),
-                  portable: true,
-                }, [basename(filePath)])
-                const pass = new PassThrough()
-                nodeStream.pipe(pass)
-                streamToRead = Readable.toWeb(pass) as ReadableStream<Uint8Array>
-              } else {
-                streamToRead = Readable.toWeb(createReadStream(filePath)) as ReadableStream<Uint8Array>
-              }
+              const streamToRead = openInputStream(resolvedPath, stat.isDirectory())
 
               const enc = createEncryptStream({
                 stream: streamToRead,
@@ -331,7 +347,10 @@ async function runSend(serverRaw: string, filePath: string) {
                 key,
                 sessionId: sess.id,
                 chunkSize: 16 * 1024, // 16 KB chunks for high compatibility with browser P2P data channels
-                onProgress: () => {}
+                onProgress: (sent: number, total: number | undefined) => {
+                  uploadedBytes = sent
+                  printProgress("Uploading (P2P)", sent, total)
+                },
               })
 
               const reader = enc.getReader()
@@ -350,8 +369,6 @@ async function runSend(serverRaw: string, filePath: string) {
                   }
 
                   channel.send(value)
-                  uploadedBytes += value.byteLength
-                  printProgress("Uploading (P2P)", uploadedBytes, totalSize)
 
                   if (channel.bufferedAmount > 1024 * 1024) {
                     await new Promise<void>((resolve, reject) => {
@@ -446,7 +463,7 @@ async function runSend(serverRaw: string, filePath: string) {
           await pc.setLocalDescription(answer)
 
           try {
-            await fetch(`${server}/session/signal/${sess.uploadToken}`, {
+            await httpFetch(`${server}/session/signal/${sess.uploadToken}`, {
               method: "POST",
               headers: { "content-type": "application/json" },
               body: JSON.stringify(answer)
@@ -465,18 +482,7 @@ async function runSend(serverRaw: string, filePath: string) {
           startTime = 0
           let uploadedBytes = 0
           
-          let streamToRead: ReadableStream<Uint8Array>
-          if (stat.isDirectory()) {
-            const nodeStream = tar.c({
-              cwd: dirname(filePath),
-              portable: true,
-            }, [basename(filePath)])
-            const pass = new PassThrough()
-            nodeStream.pipe(pass)
-            streamToRead = Readable.toWeb(pass) as ReadableStream<Uint8Array>
-          } else {
-            streamToRead = Readable.toWeb(createReadStream(filePath)) as ReadableStream<Uint8Array>
-          }
+          const streamToRead = openInputStream(resolvedPath, stat.isDirectory())
 
           const enc = createEncryptStream({ 
             stream: streamToRead, 
@@ -489,7 +495,7 @@ async function runSend(serverRaw: string, filePath: string) {
             }
           })
           
-          const uploadRes = await fetch(`${server}/upload/${sess.uploadToken}/${encodeURIComponent(channelId)}`, {
+          const uploadRes = await httpFetch(`${server}/upload/${sess.uploadToken}/${encodeURIComponent(channelId)}`, {
             method: "PUT",
             headers: { "content-type": "application/octet-stream" },
             body: enc,
@@ -518,9 +524,9 @@ async function attemptP2PDownload(
   sessionId: string,
   shouldExtract: boolean,
   outName: string,
-  expectedSize: number
+  expectedSize: number | undefined
 ): Promise<boolean> {
-  return new Promise<boolean>(async (resolve) => {
+  return new Promise<boolean>((resolve) => {
     let pc: RTCPeerConnection | null = null
     let sseReader: any = null
     let timeoutId: any = null
@@ -548,7 +554,8 @@ async function attemptP2PDownload(
       }
     }
 
-    try {
+    ;(async () => {
+      try {
       console.log(`\x1b[36mAttempting direct P2P connection...\x1b[0m`)
 
       const isLocal = server.includes("localhost") || server.includes("127.0.0.1") || server.includes("[::1]")
@@ -558,7 +565,7 @@ async function attemptP2PDownload(
 
       pc.onicecandidate = (event: any) => {
         if (event.candidate) {
-          fetch(`${server}/session/signal/${cfg.downloadToken}`, {
+          httpFetch(`${server}/session/signal/${cfg.downloadToken}`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ type: "candidate", candidate: event.candidate })
@@ -570,7 +577,7 @@ async function attemptP2PDownload(
       (channel as any).binaryType = "arraybuffer"
 
       const sseUrl = `${server}/session/events/${cfg.downloadToken}`
-      const sseRes = await fetch(sseUrl, { signal: sseController.signal })
+      const sseRes = await httpFetch(sseUrl, { signal: sseController.signal })
       if (!sseRes.ok) {
         cleanup()
         resolve(false)
@@ -619,7 +626,7 @@ async function attemptP2PDownload(
       await pc.setLocalDescription(offer)
 
       try {
-        await fetch(`${server}/session/signal/${cfg.downloadToken}`, {
+        await httpFetch(`${server}/session/signal/${cfg.downloadToken}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
@@ -655,7 +662,7 @@ async function attemptP2PDownload(
           sessionId,
           onProgress: (received: number) => {
             plainBytes = received
-            printProgress("Downloading", received)
+            printProgress("Downloading", received, expectedSize)
           },
         })
 
@@ -699,45 +706,21 @@ async function attemptP2PDownload(
         try {
           if (shouldExtract) {
             console.log(`Folder archive detected. Extracting on the fly...`)
+            const extractDir = resolveExtractDir(outPath, outName)
+            await extractTarStream(plain, extractDir)
 
-            let extractDir = "."
-            const folderName = outName.replace(".sd-dir.tar", "")
-            const targetFolder = join(dirname(outPath), folderName)
-
-            if (existsSync(targetFolder)) {
-              let counter = 1
-              let uniqueFolder = `${targetFolder} (${counter})`
-              while (existsSync(uniqueFolder)) {
-                counter++
-                uniqueFolder = `${targetFolder} (${counter})`
-              }
-              mkdirSync(uniqueFolder, { recursive: true })
-              extractDir = uniqueFolder
-              console.log(`\n\x1b[33mFolder "${folderName}" already exists. Extracting inside safety folder "${basename(uniqueFolder)}/..." to prevent overwriting.\x1b[0m`)
-            }
-
-            const extractor = tar.x({ cwd: extractDir })
-            const pass = new PassThrough()
-            pass.pipe(extractor)
-
-            await plain.pipeTo(Writable.toWeb(pass))
-
-            if (plainBytes === 0 || (expectedSize > 0 && plainBytes !== expectedSize)) {
-              throw new Error(`Incomplete transfer: received ${plainBytes} bytes, expected ${expectedSize} bytes`)
-            }
-
+            assertCompleteTransfer(plainBytes, expectedSize)
             printSuccess("Downloading", plainBytes, expectedSize)
           } else {
             await writeToFile(outPath, plain)
 
-            if (plainBytes === 0 || (expectedSize > 0 && plainBytes !== expectedSize)) {
-              throw new Error(`Incomplete transfer: received ${plainBytes} bytes, expected ${expectedSize} bytes`)
-            }
-
+            assertCompleteTransfer(plainBytes, expectedSize)
             printSuccess("Downloading", plainBytes, expectedSize)
           }
           if (channel.readyState === "open") {
             try { channel.send("ACK") } catch {}
+            // Give the SCTP transport a brief moment to transmit ACK before closing pc
+            await sleep(50)
           }
           finished = true
           cleanup()
@@ -749,18 +732,19 @@ async function attemptP2PDownload(
           resolve(false)
         }
       }
-    } catch (err: any) {
-      console.log(`\x1b[33mP2P negotiation failed: ${err.message || err}\x1b[0m`)
-      finished = true
-      cleanup()
-      resolve(false)
-    }
+      } catch (err: any) {
+        console.log(`\x1b[33mP2P negotiation failed: ${err.message || err}\x1b[0m`)
+        finished = true
+        cleanup()
+        resolve(false)
+      }
+    })()
   })
 }
 
 async function runReceive(input: string, overrideServer?: string | null) {
   const parsed = parseShareInput(input)
-  const server = normalizeServer(overrideServer ?? parsed.server ?? DEFAULT_SERVER)
+  const server = normalizeServer(overrideServer ?? parsed.server ?? getDefaultServer())
 
   const cfg = await fetchSessionCfg(server, parsed.id)
   const downloadToken = cfg?.downloadToken
@@ -773,7 +757,7 @@ async function runReceive(input: string, overrideServer?: string | null) {
   const outFlag = getFlagValue("--out")
   const noExtract = argv.includes("--no-extract")
 
-  let outName = safeOutName(parsed.fileName || cfg.fileName || "streamdrop.bin")
+  let outName = safeOutName(parsed.fileName || cfg.fileName || cfg.name || "streamdrop.bin")
   
   const isAutoTar = outName.endsWith(".sd-dir.tar")
   const shouldExtract = isAutoTar && !outFlag && !noExtract
@@ -795,7 +779,8 @@ async function runReceive(input: string, overrideServer?: string | null) {
     }
   }
 
-  const expectedSize = typeof cfg.size === "number" ? cfg.size : (parseInt(cfg.size, 10) || 0)
+  const parsedCfgSize = typeof cfg.size === "number" ? cfg.size : (typeof cfg.size === "string" && /^\d+$/.test(cfg.size) ? parseInt(cfg.size, 10) : undefined)
+  const expectedSize = parsed.fileSize ?? parsedCfgSize
   const p2pSuccess = await attemptP2PDownload(
     server,
     cfg,
@@ -822,7 +807,7 @@ async function runReceive(input: string, overrideServer?: string | null) {
     const { timeoutSignal, cleanup } = createFetchTimeout()
     let res: Response
     try {
-      res = await fetch(`${server}/d/${downloadToken}`, {
+      res = await httpFetch(`${server}/d/${downloadToken}`, {
         method: "GET",
         headers: { accept: "application/octet-stream" },
         signal: timeoutSignal,
@@ -877,7 +862,7 @@ async function runReceive(input: string, overrideServer?: string | null) {
       sessionId: parsed.id,
       onProgress: (received: number) => {
         plainBytes = received
-        printProgress("Downloading", received)
+        printProgress("Downloading", received, expectedSize)
       },
     })
 
@@ -886,45 +871,15 @@ async function runReceive(input: string, overrideServer?: string | null) {
     try {
       if (shouldExtract) {
         console.log(`Folder archive detected. Extracting on the fly...`)
+        const extractDir = resolveExtractDir(outPath, outName)
+        await extractTarStream(plain, extractDir)
 
-        let extractDir = "."
-        const folderName = outName.replace(".sd-dir.tar", "")
-        const targetFolder = join(dirname(outPath), folderName)
-
-        if (existsSync(targetFolder)) {
-          let counter = 1
-          let uniqueFolder = `${targetFolder} (${counter})`
-          while (existsSync(uniqueFolder)) {
-            counter++
-            uniqueFolder = `${targetFolder} (${counter})`
-          }
-          mkdirSync(uniqueFolder, { recursive: true })
-          extractDir = uniqueFolder
-          console.log(`\n\x1b[33mFolder "${folderName}" already exists. Extracting inside safety folder "${basename(uniqueFolder)}/..." to prevent overwriting.\x1b[0m`)
-        }
-
-        const extractor = tar.x({
-          cwd: extractDir,
-        })
-        const pass = new PassThrough()
-        pass.pipe(extractor)
-
-        await plain.pipeTo(Writable.toWeb(pass))
-
-        const expectedSize = typeof cfg.size === "number" ? cfg.size : (parseInt(cfg.size, 10) || 0)
-        if (plainBytes === 0 || (expectedSize > 0 && plainBytes !== expectedSize)) {
-          throw new Error(`Incomplete transfer: received ${plainBytes} bytes, expected ${expectedSize} bytes`)
-        }
-
+        assertCompleteTransfer(plainBytes, expectedSize)
         printSuccess("Downloading", plainBytes, expectedSize)
       } else {
         await writeToFile(outPath, plain)
 
-        const expectedSize = typeof cfg.size === "number" ? cfg.size : (parseInt(cfg.size, 10) || 0)
-        if (plainBytes === 0 || (expectedSize > 0 && plainBytes !== expectedSize)) {
-          throw new Error(`Incomplete transfer: received ${plainBytes} bytes, expected ${expectedSize} bytes`)
-        }
-
+        assertCompleteTransfer(plainBytes, expectedSize)
         printSuccess("Downloading", plainBytes, expectedSize)
       }
 
@@ -943,7 +898,69 @@ async function runReceive(input: string, overrideServer?: string | null) {
   }
 }
 
-function parseShareInput(input: string): { server?: string; id: string; keyFrag: string; fileName?: string } {
+function openInputStream(resolvedPath: string, isDir: boolean): ReadableStream<Uint8Array> {
+  if (isDir) {
+    const nodeStream = tar.c(
+      {
+        cwd: dirname(resolvedPath),
+        portable: true,
+      },
+      [basename(resolvedPath)],
+    )
+    const pass = new PassThrough()
+    nodeStream.pipe(pass)
+    return Readable.toWeb(pass) as ReadableStream<Uint8Array>
+  }
+  if (IS_BUN) {
+    return Bun.file(resolvedPath).stream() as ReadableStream<Uint8Array>
+  }
+  return Readable.toWeb(createReadStream(resolvedPath)) as ReadableStream<Uint8Array>
+}
+
+function resolveExtractDir(outPath: string, outName: string): string {
+  let extractDir = "."
+  const folderName = outName.replace(".sd-dir.tar", "")
+  const targetFolder = join(dirname(outPath), folderName)
+
+  if (existsSync(targetFolder)) {
+    let counter = 1
+    let uniqueFolder = `${targetFolder} (${counter})`
+    while (existsSync(uniqueFolder)) {
+      counter++
+      uniqueFolder = `${targetFolder} (${counter})`
+    }
+    mkdirSync(uniqueFolder, { recursive: true })
+    extractDir = uniqueFolder
+    console.log(
+      `\n\x1b[33mFolder "${folderName}" already exists. Extracting inside safety folder "${basename(uniqueFolder)}/..." to prevent overwriting.\x1b[0m`,
+    )
+  }
+  return extractDir
+}
+
+async function extractTarStream(plain: ReadableStream<Uint8Array>, extractDir: string) {
+  const extractor = tar.x({ cwd: extractDir })
+  const pass = new PassThrough()
+  const extractDone = new Promise<void>((resolve, reject) => {
+    extractor.once("finish", resolve)
+    extractor.once("close", resolve)
+    extractor.once("error", reject)
+  })
+  pass.pipe(extractor)
+  await Promise.all([plain.pipeTo(Writable.toWeb(pass)), extractDone])
+}
+
+function assertCompleteTransfer(plainBytes: number, expectedSize: number | undefined) {
+  if (expectedSize !== undefined) {
+    if (plainBytes !== expectedSize) {
+      throw new Error(`Incomplete transfer: received ${plainBytes} bytes, expected ${expectedSize} bytes`)
+    }
+  } else if (plainBytes === 0) {
+    throw new Error("Incomplete transfer: received 0 bytes")
+  }
+}
+
+function parseShareInput(input: string): { server?: string; id: string; keyFrag: string; fileName?: string; fileSize?: number } {
   const s = input.trim()
   
   if (!s.startsWith("http://") && !s.startsWith("https://") && s.includes(":")) {
@@ -963,7 +980,7 @@ function parseShareInput(input: string): { server?: string; id: string; keyFrag:
     return { id, keyFrag, fileName }
   }
 
-  let url: URL | null = null
+  let url: URL
   if (s.startsWith("http://") || s.startsWith("https://")) {
     url = new URL(s)
   } else if (s.includes("#")) {
@@ -982,6 +999,7 @@ function parseShareInput(input: string): { server?: string; id: string; keyFrag:
   // Last segment may be a numeric byte-size appended by newer share links
   const lastPart = fragParts[fragParts.length - 1] ?? ""
   const hasSize = fragParts.length >= 3 && /^\d+$/.test(lastPart)
+  const fileSize = hasSize ? parseInt(lastPart, 10) : undefined
   const nameParts = hasSize ? fragParts.slice(1, -1) : fragParts.slice(1)
 
   let fileName: string | undefined
@@ -994,17 +1012,18 @@ function parseShareInput(input: string): { server?: string; id: string; keyFrag:
   }
 
   const server = s.startsWith("http://") || s.startsWith("https://") ? url.origin : undefined
-  return { server, id, keyFrag, fileName }
+  return { server, id, keyFrag, fileName, fileSize }
 }
 
 function safeOutName(name: string) {
   const base = name.split(/[\\/]/).pop() || "streamdrop.bin"
   const cleaned = base.replaceAll(/[\r\n"]/g, "").trim()
-  return cleaned || "streamdrop.bin"
+  if (!cleaned || cleaned === "." || cleaned === "..") return "streamdrop.bin"
+  return cleaned
 }
 
 async function fetchSessionCfg(server: string, id: string) {
-  const res = await fetch(`${server}/${encodeURIComponent(id)}`, { headers: { accept: "application/json" } })
+  const res = await httpFetch(`${server}/${encodeURIComponent(id)}`, { headers: { accept: "application/json" } })
   if (!res.ok) {
     if (res.status === 404) throw new Error("File session not found or has expired.")
     throw new Error(`Failed to fetch session: HTTP ${res.status}`)
@@ -1021,7 +1040,7 @@ async function fetchJson(url: string, init: RequestInit & { timeout?: number } =
   const userSignal = init.signal ?? undefined
   const { timeoutSignal, cleanup } = createFetchTimeout(userSignal)
   try {
-    const res = await fetch(url, {
+    const res = await httpFetch(url, {
       ...init,
       signal: timeoutSignal,
       headers: { ...(init.headers || {}), accept: "application/json" },
@@ -1053,7 +1072,7 @@ async function claim(server: string, uploadToken: string, channelId?: string): P
     const { timeoutSignal, cleanup } = createFetchTimeout()
     try {
       const qs = channelId ? `?channelId=${encodeURIComponent(channelId)}` : ""
-      const res = await fetch(`${server}/claim/${uploadToken}${qs}`, {
+      const res = await httpFetch(`${server}/claim/${uploadToken}${qs}`, {
         method: "POST",
         headers: { accept: "application/json" },
         signal: timeoutSignal,
@@ -1081,6 +1100,11 @@ async function claim(server: string, uploadToken: string, channelId?: string): P
 }
 
 async function writeToFile(path: string, stream: ReadableStream<Uint8Array>) {
+  if (IS_BUN) {
+    // Bun 1.4.1+ streams Response bodies directly to disk via Bun.write without buffering in memory
+    await Bun.write(path, new Response(stream))
+    return
+  }
   const w = createWriteStream(path)
   await stream.pipeTo(Writable.toWeb(w))
 }
@@ -1094,29 +1118,11 @@ function backoffMs(attempt: number) {
 }
 
 function createFetchTimeout(signal?: AbortSignal): { timeoutSignal: AbortSignal; cleanup: () => void } {
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), 30000)
-
-  const onParentAbort = () => {
-    controller.abort()
-    clearTimeout(timeoutId)
-  }
-
-  if (signal) {
-    if (signal.aborted) {
-      controller.abort()
-      clearTimeout(timeoutId)
-    } else {
-      signal.addEventListener("abort", onParentAbort, { once: true })
-    }
-  }
-
+  const timeout = AbortSignal.timeout(30000)
+  const timeoutSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
   return {
-    timeoutSignal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timeoutId)
-      if (signal) signal.removeEventListener("abort", onParentAbort)
-    },
+    timeoutSignal,
+    cleanup: () => {},
   }
 }
 

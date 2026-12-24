@@ -27,12 +27,12 @@ afterAll(async () => {
   if (testServer) testServer.stop()
 })
 
-test("CLI receives using the new quote-free receive code format", async () => {
+test.each([1024, 0])("CLI receives %i bytes using the compact receive code", async (size) => {
   const testFileName = `cli-test-quotefree-${Date.now()}.bin`
   const testFilePath = join(tmpdir(), testFileName)
   const receivedFilePath = join(process.cwd(), testFileName)
 
-  const testData = randomBytes(1024)
+  const testData = randomBytes(size)
   await writeFile(testFilePath, testData)
 
   let receiveCode = ""
@@ -54,7 +54,7 @@ test("CLI receives using the new quote-free receive code format", async () => {
   })
 
   expect(receiveCode).toBeTruthy()
-  expect(receiveCode).toContain(":")
+  expect(receiveCode.split(":")).toEqual([expect.any(String), expect.any(String), testFileName])
 
   const receiver = spawn(bunPath, [cliScriptPath, "receive", receiveCode, "--server", serverUrl])
   

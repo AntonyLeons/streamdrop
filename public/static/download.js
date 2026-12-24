@@ -64,7 +64,7 @@ elStart.addEventListener("click", async () => {
 })
 
 async function tryWebRTCDownload(raw) {
-  return new Promise(async (resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let p2pSse = null
     let peerConnection = null
     let timeoutId = null
@@ -130,6 +130,7 @@ async function tryWebRTCDownload(raw) {
         
         const file = msg.file
         const url = URL.createObjectURL(file)
+        sessionObjectUrls.add(url)
         const a = document.createElement("a")
         a.href = url
         a.download = suggestedName
@@ -152,7 +153,8 @@ async function tryWebRTCDownload(raw) {
       }
     }
 
-    try {
+    ;(async () => {
+      try {
       p2pSse = new EventSource(`/session/events/${cfg.downloadToken}`)
       
       peerConnection = new RTCPeerConnection({
@@ -239,9 +241,10 @@ async function tryWebRTCDownload(raw) {
           browser: isWebKit ? "webkit" : "default"
         })
       })
-    } catch (err) {
-      fail(err)
-    }
+      } catch (err) {
+        fail(err)
+      }
+    })()
   })
 }
 
@@ -313,14 +316,6 @@ async function run({ raw }) {
       // Initialize the worker for HTTP download
       const worker = new Worker("/static/download-worker.js", { type: "module" })
       let finished = false
-      
-      const failWorker = (err) => {
-        if (finished) return
-        finished = true
-        worker.postMessage({ type: "abort" })
-        worker.terminate()
-        throw err
-      }
 
       const completionPromise = new Promise((resResolve, resReject) => {
         worker.onmessage = (event) => {
@@ -376,18 +371,22 @@ async function run({ raw }) {
             break
           }
           if (value) {
-            const buf = value.buffer
+            const buf =
+              value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+                ? value.buffer
+                : value.slice().buffer
             worker.postMessage({ type: "chunk", data: buf }, [buf])
           }
         }
 
         const { file, opfsName } = await completionPromise
 
-        if (plainBytes === 0 || (fileSize > 0 && plainBytes !== fileSize)) {
+        if (fileSize > 0 ? plainBytes !== fileSize : (!hasSize && plainBytes === 0)) {
           throw new Error(`Incomplete transfer: received ${plainBytes} bytes, expected ${fileSize} bytes`)
         }
 
         const url = URL.createObjectURL(file)
+        sessionObjectUrls.add(url)
         const a = document.createElement("a")
         a.href = url
         a.download = suggestedName
@@ -480,8 +479,13 @@ sweepStaleOpfs()
 // on pagehide; the 24h sweep above catches anything that escapes (tab crash,
 // force-quit, etc.).
 const sessionOpfsFiles = new Set()
+const sessionObjectUrls = new Set()
 
 window.addEventListener("pagehide", () => {
+  for (const url of sessionObjectUrls) {
+    URL.revokeObjectURL(url)
+  }
+  sessionObjectUrls.clear()
   if (sessionOpfsFiles.size === 0) return
   if (!navigator.storage?.getDirectory) return
   navigator.storage.getDirectory().then((root) => {
@@ -515,10 +519,10 @@ async function sweepStaleOpfs() {
 }
 
 function formatSpeed(bytesPerSec) {
-  if (bytesPerSec === 0) return "0 B/s"
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s"
   const k = 1024
   const sizes = ["B/s", "KB/s", "MB/s", "GB/s"]
-  const i = Math.floor(Math.log(bytesPerSec) / Math.log(k))
+  const i = Math.max(0, Math.min(sizes.length - 1, Math.floor(Math.log(bytesPerSec) / Math.log(k))))
   return parseFloat((bytesPerSec / Math.pow(k, i)).toFixed(1)) + " " + sizes[i]
 }
 
@@ -603,14 +607,18 @@ document.addEventListener("click", async (e) => {
   if (tabBtn) {
     const os = tabBtn.dataset.os
     const cliInstallCmd = document.getElementById("cli-install-cmd")
+    const cliInstallKicker = document.getElementById("cli-install-kicker")
     
     if (cliInstallCmd) {
       if (os === "npm") {
         cliInstallCmd.value = "npm install -g streamdrop-cli"
+        if (cliInstallKicker) cliInstallKicker.textContent = "Install with npm"
       } else if (os === "brew") {
         cliInstallCmd.value = "brew install AntonyLeons/tap/streamdrop-cli"
+        if (cliInstallKicker) cliInstallKicker.textContent = "Install with Homebrew"
       } else if (os === "win") {
         cliInstallCmd.value = "scoop bucket add antonyleons https://github.com/AntonyLeons/scoop-bucket\nscoop install streamdrop-cli"
+        if (cliInstallKicker) cliInstallKicker.textContent = "Install with Scoop"
       }
     }
     document.querySelectorAll(".tab-btn").forEach(btn => btn.classList.toggle("active", btn === tabBtn))
@@ -663,12 +671,31 @@ if (isFacebookOrInstagram) {
     elInAppWarn.classList.remove("hidden")
     const elInAppText = document.getElementById("in-app-warning-text")
     if (elInAppText) {
+      elInAppText.textContent = ""
+      const strong = document.createElement("strong")
+      strong.textContent = "Downloads are blocked inside Facebook/Instagram/LinkedIn!"
+      elInAppText.appendChild(strong)
       if (isAndroid) {
-        const currentUrlNoProtocol = window.location.href.replace(/^https?:\/\//, '')
+        const currentUrlNoProtocol = window.location.href.replace(/^https?:\/\//, "")
         const intentUrl = `intent://${currentUrlNoProtocol}#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(window.location.href)};end`
-        elInAppText.innerHTML = `<strong>Downloads are blocked inside Facebook/Instagram/LinkedIn!</strong> Please open this page in Chrome to download files. <a href="${intentUrl}" style="display: inline-block; margin-top: 8px; font-weight: bold; text-decoration: underline; color: inherit;">Tap here to open in Chrome &rarr;</a>`
+        elInAppText.appendChild(document.createTextNode(" Please open this page in Chrome to download files. "))
+        const link = document.createElement("a")
+        link.href = intentUrl
+        link.style.display = "inline-block"
+        link.style.marginTop = "8px"
+        link.style.fontWeight = "bold"
+        link.style.textDecoration = "underline"
+        link.style.color = "inherit"
+        link.textContent = "Tap here to open in Chrome \u2192"
+        elInAppText.appendChild(link)
       } else {
-        elInAppText.innerHTML = `<strong>Downloads are blocked inside Facebook/Instagram/LinkedIn!</strong> Please tap the menu icon (••• or share) at the top/bottom and select <strong>"Open in Safari"</strong> to download this file.`
+        elInAppText.appendChild(
+          document.createTextNode(" Please tap the menu icon (\u2022\u2022\u2022 or share) at the top/bottom and select "),
+        )
+        const safariStrong = document.createElement("strong")
+        safariStrong.textContent = '"Open in Safari"'
+        elInAppText.appendChild(safariStrong)
+        elInAppText.appendChild(document.createTextNode(" to download this file."))
       }
     }
   }

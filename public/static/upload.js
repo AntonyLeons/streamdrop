@@ -275,15 +275,18 @@ document.addEventListener("click", async (e) => {
   if (tabBtn) {
     const os = tabBtn.dataset.os
     const cliInstallCmd = document.getElementById("cli-install-cmd")
+    const cliInstallKicker = document.getElementById("cli-install-kicker")
 
-    
     if (cliInstallCmd) {
       if (os === "npm") {
         cliInstallCmd.value = "npm install -g streamdrop-cli"
+        if (cliInstallKicker) cliInstallKicker.textContent = "Install with npm"
       } else if (os === "brew") {
         cliInstallCmd.value = "brew install AntonyLeons/tap/streamdrop-cli"
+        if (cliInstallKicker) cliInstallKicker.textContent = "Install with Homebrew"
       } else if (os === "win") {
         cliInstallCmd.value = "scoop bucket add antonyleons https://github.com/AntonyLeons/scoop-bucket\nscoop install streamdrop-cli"
+        if (cliInstallKicker) cliInstallKicker.textContent = "Install with Scoop"
       }
     }
     document.querySelectorAll(".tab-btn").forEach(btn => btn.classList.toggle("active", btn === tabBtn))
@@ -482,10 +485,10 @@ async function sweepStaleOpfs() {
 }
 
 function formatSpeed(bytesPerSec) {
-  if (bytesPerSec === 0) return "0 B/s"
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s"
   const k = 1024
   const sizes = ["B/s", "KB/s", "MB/s", "GB/s"]
-  const i = Math.floor(Math.log(bytesPerSec) / Math.log(k))
+  const i = Math.max(0, Math.min(sizes.length - 1, Math.floor(Math.log(bytesPerSec) / Math.log(k))))
   return parseFloat((bytesPerSec / Math.pow(k, i)).toFixed(1)) + " " + sizes[i]
 }
 
@@ -804,7 +807,17 @@ async function startTransfer(file) {
               item.setState("Uploading (P2P)")
               
               let startTime = Date.now()
-              
+
+              const selfIsWebKit = CSS.supports("-webkit-touch-callout", "none") || 
+                                  (navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome') && !navigator.userAgent.includes('Edg') && !navigator.userAgent.includes('Android')) ||
+                                  navigator.userAgent.toLowerCase().includes('firefox');
+              const finalChunkSize = (selfIsWebKit || peerIsWebKit) ? 16 * 1024 : 64 * 1024;
+
+              const uploadWorker = new Worker("/static/upload-worker.js", { type: "module" })
+              let done = 0
+              let lastTime = Date.now()
+              let rejectEncPromise = null
+
               let resumeResolve = null
               channel.bufferedAmountLowThreshold = 256 * 1024 // 256 KB
               channel.onbufferedamountlow = () => {
@@ -822,21 +835,11 @@ async function startTransfer(file) {
                 if (rejectEncPromise) rejectEncPromise(err || new Error("channel_error"))
               }
 
-              const selfIsWebKit = CSS.supports("-webkit-touch-callout", "none") || 
-                                  (navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome') && !navigator.userAgent.includes('Edg') && !navigator.userAgent.includes('Android')) ||
-                                  navigator.userAgent.toLowerCase().includes('firefox');
-              const finalChunkSize = (selfIsWebKit || peerIsWebKit) ? 16 * 1024 : 64 * 1024;
-
-              const uploadWorker = new Worker("/static/upload-worker.js", { type: "module" })
-              let done = 0
-              let lastTime = Date.now()
-
               const cleanupWorker = () => {
                 uploadWorker.terminate()
               }
               abortController.signal.addEventListener("abort", cleanupWorker)
 
-              let rejectEncPromise = null
               const encryptPromise = new Promise((resolveEnc, rejectEnc) => {
                 rejectEncPromise = rejectEnc
                 uploadWorker.onmessage = async (event) => {
